@@ -1,0 +1,84 @@
+name: qc-bell-collect
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install client
+        run: python3 -m pip install --quiet --index-url https://pypi.org/simple pyquafu==0.4.5
+      - name: Collect sealed task without resubmission
+        env:
+          QUAFU_TOKEN: ${{ secrets.QUAFU_API_TOKEN }}
+          PENDING_TASK: ${{ secrets.QC_PENDING_TASK }}
+        run: |
+          python3 - <<'PYEOF'
+          import hashlib, json, os, time
+          from quafu import Task, User
+          if not os.environ.get('PENDING_TASK'):
+              print('COLLECT_ABORT NO_PENDING_TASK'); raise SystemExit(2)
+          meta = json.loads(os.environ['PENDING_TASK'])
+          task = Task(User(os.environ['QUAFU_TOKEN']))
+          deadline = time.time() + 480
+          result = None
+          while time.time() < deadline:
+              try:
+                  candidate = task.retrieve(meta['task_id'])
+                  if str(candidate.task_status).lower() in ('completed','failed','cancelled','canceled'):
+                      result = candidate; break
+              except Exception:
+                  pass
+              time.sleep(15)
+          if result is None:
+              receipt = {'status':'HARDWARE_PENDING','payload_sha256':meta['payload_sha256'],
+                         'new_qpu_tasks':0,'pending_secret_retained':True}
+              print('HARDWARE_PENDING '+json.dumps(receipt,sort_keys=True))
+          else:
+              status = str(result.task_status)
+              counts = {}
+              if status.lower() == 'completed':
+                  counts = {str(k).replace(' ',''):int(v) for k,v in dict(result.counts).items()}
+              total = sum(counts.values())
+              p = {k:counts.get(k,0)/total if total else 0.0 for k in ('00','01','10','11')}
+              passed = bool(total == meta['shots'] and p['00']+p['11'] >= 0.9
+                            and min(p['00'],p['11']) >= 0.25 and p['01']+p['10'] <= 0.1)
+              canonical_counts = json.dumps(counts,sort_keys=True,separators=(',',':'))
+              receipt = {'status':'HARDWARE_COLLECTED','task_status':status,'backend':meta['backend'],
+                         'shots':meta['shots'],'counts':counts,'total_counts':total,
+                         'probabilities':p,'bell_support':p['00']+p['11'],
+                         'forbidden_probability':p['01']+p['10'],
+                         'hardware_bell_pass':passed,'payload_sha256':meta['payload_sha256'],
+                         'submission_run_id':meta['run_id'],'new_qpu_tasks':0,
+                         'raw_counts_sha256':hashlib.sha256(canonical_counts.encode()).hexdigest()}
+              print('HARDWARE_COLLECTED '+json.dumps(receipt,sort_keys=True))
+          with open('bell_collection_receipt.json','w') as f: json.dump(receipt,f,indent=2,sort_keys=True)
+          PYEOF
+      - name: Clear terminal pending secret
+        if: success()
+        env:
+          ADMIN_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          PENDING_TASK: ${{ secrets.QC_PENDING_TASK }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, requests
+          with open('bell_collection_receipt.json') as f: receipt=json.load(f)
+          if receipt['status'] != 'HARDWARE_COLLECTED':
+              print('PENDING_SECRET_RETAINED'); raise SystemExit(0)
+          api='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/secrets/QC_PENDING_TASK'
+          h={'Authorization':'Bearer '+os.environ['ADMIN_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
+          r=requests.delete(api,headers=h,timeout=30)
+          assert r.status_code==204,'terminal pending-secret cleanup failed'
+          print('TERMINAL_PENDING_SECRET_DELETED')
+          PYEOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bell-collection-receipt
+          path: bell_collection_receipt.json
+          if-no-files-found: ignore
