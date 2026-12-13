@@ -1,0 +1,95 @@
+name: qc-bell-single-submission
+on:
+  workflow_dispatch:
+    inputs:
+      payload_sha256:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install clients
+        run: python3 -m pip install --quiet --index-url https://pypi.org/simple pyquafu==0.4.5 pynacl
+      - name: Known-answer gate and single submission
+        id: submit
+        env:
+          QUAFU_TOKEN: ${{ secrets.QUAFU_API_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          EXPECTED_HASH: ${{ inputs.payload_sha256 }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64, hashlib, json, os, time
+          import numpy as np
+          import requests
+          from nacl.public import PublicKey, SealedBox
+          payload = {'backend':'ScQ-P5','shots':1024,'compile':True,
+                     'circuit':{'num_qubits':2,'gates':[['h',0],['cnot',0,1]],'measure':[0,1]},
+                     'expected':{'00':0.5,'11':0.5},'forbidden_outcomes':['01','10'],
+                     'submission':'exactly_once_no_retry','wait':False}
+          canonical = json.dumps(payload, sort_keys=True, separators=(',',':'))
+          digest = hashlib.sha256(canonical.encode()).hexdigest()
+          assert digest == os.environ['EXPECTED_HASH'], 'preregistration hash mismatch'
+          # Independent ideal state-vector known answer.
+          psi = np.zeros(4, complex); psi[0] = 1
+          H = np.array([[1,1],[1,-1]], complex)/np.sqrt(2)
+          psi = np.kron(H, np.eye(2)) @ psi
+          cnot = np.array([[1,0,0,0],[0,1,0,0],[0,0,0,1],[0,0,1,0]], complex)
+          psi = cnot @ psi
+          probs = np.abs(psi)**2
+          assert np.allclose(probs, [0.5,0,0,0.5], atol=1e-14)
+          def judge(counts):
+              total = sum(counts.values())
+              p = {k:counts.get(k,0)/total for k in ('00','01','10','11')}
+              return p['00']+p['11'] >= 0.9 and min(p['00'],p['11']) >= 0.25 and p['01']+p['10'] <= 0.1
+          assert judge({'00':512,'11':512})
+          assert not judge({'01':512,'10':512})
+          if not os.environ.get('QUAFU_TOKEN') or not os.environ.get('ADMIN_TOKEN'):
+              print('SUBMIT_ABORT MISSING_RUNTIME_SECRET'); raise SystemExit(2)
+          api = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY']
+          gh = {'Authorization':'Bearer '+os.environ['ADMIN_TOKEN'],
+                'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
+          pending = requests.get(api+'/actions/secrets/QC_PENDING_TASK',headers=gh,timeout=30)
+          if pending.status_code == 200:
+              print('SUBMIT_ABORT PENDING_TASK_ALREADY_EXISTS'); raise SystemExit(3)
+          assert pending.status_code == 404, 'pending-secret preflight failed'
+          key_response = requests.get(api+'/actions/secrets/public-key',headers=gh,timeout=30)
+          assert key_response.status_code == 200, 'repository public-key preflight failed'
+          key_json = key_response.json(); box = SealedBox(PublicKey(key_json['key']))
+          from quafu import QuantumCircuit, Task, User
+          task = Task(User(os.environ['QUAFU_TOKEN']))
+          backends = task._available_backends
+          assert 'ScQ-P5' in backends, 'fixed backend absent'
+          assert str(getattr(backends['ScQ-P5'],'status','')).lower() == 'online', 'fixed backend not online'
+          qc = QuantumCircuit(2); qc.h(0); qc.cnot(0,1); qc.measure([0,1])
+          task.config(backend='ScQ-P5',shots=1024,compile=True)
+          try:
+              submitted = task.send(qc,name='qc_bell_'+os.environ['GITHUB_RUN_ID'],
+                                    group='qc_bell_known_answer',wait=False)
+          except Exception as exc:
+              print('SUBMIT_ERROR '+type(exc).__name__+' NO_RETRY'); raise SystemExit(4)
+          metadata = {'task_id':submitted.taskid,'payload_sha256':digest,'backend':'ScQ-P5',
+                      'shots':1024,'run_id':os.environ['GITHUB_RUN_ID'],
+                      'submitted_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
+          encrypted = base64.b64encode(box.encrypt(json.dumps(metadata).encode())).decode()
+          put = requests.put(api+'/actions/secrets/QC_PENDING_TASK',headers=gh,timeout=30,
+                             json={'encrypted_value':encrypted,'key_id':key_json['key_id']})
+          if put.status_code not in (201,204):
+              print('SUBMITTED_BUT_TASK_ID_SEAL_FAILED NO_RETRY'); raise SystemExit(5)
+          receipt = {'status':'HARDWARE_SUBMITTED','backend':'ScQ-P5','shots':1024,
+                     'payload_sha256':digest,'task_id_sealed':True,'new_qpu_tasks':1}
+          with open('bell_submission_receipt.json','w') as f: json.dump(receipt,f,indent=2)
+          print('HARDWARE_SUBMITTED '+json.dumps(receipt,sort_keys=True))
+          PYEOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bell-submission-receipt
+          path: bell_submission_receipt.json
+          if-no-files-found: ignore
