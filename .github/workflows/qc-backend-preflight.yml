@@ -8,6 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install client
         run: python3 -m pip install --quiet --index-url https://pypi.org/simple pyquafu==0.4.5
       - name: Read-only backend preflight
