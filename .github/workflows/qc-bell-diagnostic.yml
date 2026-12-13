@@ -1,0 +1,115 @@
+name: qc-bell-diagnostic
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install client
+        run: python3 -m pip install --quiet --index-url https://pypi.org/simple pyquafu==0.4.5 requests
+      - name: Read sealed task with sanitized diagnostics
+        env:
+          QUAFU_TOKEN: ${{ secrets.QUAFU_API_TOKEN }}
+          PENDING_TASK: ${{ secrets.QC_PENDING_TASK }}
+        run: |
+          python3 - <<'PYEOF'
+          import ast, hashlib, json, os
+          import requests
+          if not os.environ.get('PENDING_TASK'):
+              print('DIAGNOSTIC_ABORT NO_PENDING_TASK'); raise SystemExit(2)
+          meta = json.loads(os.environ['PENDING_TASK'])
+          response = requests.post(
+              'https://quafu.baqis.ac.cn/qbackend/scq_task_recall/',
+              headers={'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8',
+                       'api_token':os.environ['QUAFU_TOKEN']},
+              data={'task_id':meta['task_id']}, timeout=45)
+          receipt = {'payload_sha256':meta['payload_sha256'], 'new_qpu_tasks':0,
+                     'http_status':response.status_code, 'diagnostic_only':True}
+          try:
+              data = response.json()
+          except Exception:
+              data = {}
+              receipt['json_parse'] = False
+          else:
+              receipt['json_parse'] = True
+          if isinstance(data, dict):
+              receipt['response_keys'] = sorted(str(k) for k in data.keys())
+              code = data.get('status', data.get('code'))
+              if isinstance(code, int) and not isinstance(code, bool):
+                  receipt['server_numeric_status'] = code
+          else:
+              data = {}
+              receipt['response_keys'] = []
+          status_map = {0:'In Queue',1:'Running',2:'Completed',3:'Canceled',4:'Failed',5:'Pending'}
+          code = data.get('status') if isinstance(data, dict) else None
+          if response.ok and isinstance(code, int) and code in status_map:
+              observed = status_map[code]
+              receipt['observed_status'] = observed
+              if observed in ('Completed','Canceled','Failed'):
+                  counts = {}
+                  parse_error = None
+                  if observed == 'Completed':
+                      try:
+                          raw = data['res']
+                          values = ast.literal_eval(raw) if isinstance(raw, str) else raw
+                          assert isinstance(values, dict)
+                          counts = {str(k).replace(' ',''):int(v) for k,v in values.items()}
+                      except Exception as exc:
+                          parse_error = type(exc).__name__
+                  total = sum(counts.values())
+                  p = {k:counts.get(k,0)/total if total else 0.0 for k in ('00','01','10','11')}
+                  passed = bool(not parse_error and total == meta['shots'] and p['00']+p['11'] >= 0.9
+                                and min(p['00'],p['11']) >= 0.25 and p['01']+p['10'] <= 0.1)
+                  canonical = json.dumps(counts,sort_keys=True,separators=(',',':'))
+                  receipt.update({'status':'HARDWARE_COLLECTED','task_status':observed,
+                      'backend':meta['backend'],'shots':meta['shots'],'counts':counts,
+                      'total_counts':total,'probabilities':p,'bell_support':p['00']+p['11'],
+                      'forbidden_probability':p['01']+p['10'],'hardware_bell_pass':passed,
+                      'submission_run_id':meta['run_id'],
+                      'raw_counts_sha256':hashlib.sha256(canonical.encode()).hexdigest(),
+                      'diagnostic_only':False})
+                  if parse_error:
+                      receipt['counts_parse_exception_type'] = parse_error
+              else:
+                  receipt.update({'status':'HARDWARE_PENDING','pending_secret_retained':True})
+          else:
+              receipt.update({'status':'HARDWARE_DIAGNOSTIC_UNRESOLVED','pending_secret_retained':True})
+              # Preserve only the exception class if the high-level parser also fails; never print the response body.
+              try:
+                  from quafu import Task, User
+                  Task(User(os.environ['QUAFU_TOKEN'])).retrieve(meta['task_id'])
+                  receipt['high_level_retrieve'] = 'RETURNED_WITHOUT_STANDARD_STATUS'
+              except Exception as exc:
+                  receipt['high_level_retrieve_exception_type'] = type(exc).__name__
+          with open('bell_diagnostic_receipt.json','w') as f:
+              json.dump(receipt,f,indent=2,sort_keys=True)
+          print('HARDWARE_DIAGNOSTIC '+json.dumps(receipt,sort_keys=True))
+          PYEOF
+      - name: Clear terminal pending secret
+        if: success()
+        env:
+          ADMIN_TOKEN: ${{ secrets.AI_FULL_PAT }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, requests
+          with open('bell_diagnostic_receipt.json') as f: receipt=json.load(f)
+          if receipt['status'] != 'HARDWARE_COLLECTED':
+              print('PENDING_SECRET_RETAINED'); raise SystemExit(0)
+          api='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/secrets/QC_PENDING_TASK'
+          h={'Authorization':'Bearer '+os.environ['ADMIN_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
+          r=requests.delete(api,headers=h,timeout=30)
+          assert r.status_code==204,'terminal pending-secret cleanup failed'
+          print('TERMINAL_PENDING_SECRET_DELETED')
+          PYEOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bell-diagnostic-receipt
+          path: bell_diagnostic_receipt.json
+          if-no-files-found: ignore
