@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 8
     steps:
       - name: Install client
-        run: python3 -m pip install --quiet pyquafu
+        run: python3 -m pip install --quiet --index-url https://pypi.org/simple pyquafu==0.4.5
       - name: Read-only backend preflight
         env:
           QUAFU_TOKEN: ${{ secrets.QUAFU_API_TOKEN }}
