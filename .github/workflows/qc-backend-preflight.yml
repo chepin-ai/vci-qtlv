@@ -1,0 +1,37 @@
+name: qc-backend-preflight
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install client
+        run: python3 -m pip install --quiet pyquafu
+      - name: Read-only backend preflight
+        env:
+          QUAFU_TOKEN: ${{ secrets.QUAFU_API_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+          if not os.environ.get('QUAFU_TOKEN'):
+              print('PREFLIGHT_FAIL MISSING_SECRET')
+              raise SystemExit(2)
+          try:
+              from quafu import Task, User
+              task = Task(User(os.environ['QUAFU_TOKEN']))
+              backends = task._available_backends
+              selected = {}
+              for name in ('ScQ-P5', 'ScQ-Sim10'):
+                  if name in backends:
+                      b = backends[name]
+                      selected[name] = {
+                          'status': str(getattr(b, 'status', 'unknown')),
+                          'qubits': int(getattr(b, 'qubit_num', 0))}
+              print('PREFLIGHT_PASS ' + json.dumps({'backend_count': len(backends), 'selected': selected}, sort_keys=True))
+          except Exception as exc:
+              print('PREFLIGHT_FAIL ' + type(exc).__name__)
+              raise SystemExit(3)
+          PYEOF
