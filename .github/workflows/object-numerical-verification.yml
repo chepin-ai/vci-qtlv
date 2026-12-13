@@ -1,0 +1,74 @@
+name: object-numerical-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Generic verification channel identifier
+        required: false
+        default: default
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout object source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.OBJECT_NUMERICAL_TARGET_REPO }}
+          token: ${{ secrets.AI_FULL_PAT }}
+          path: object
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Prepare numerical verifier
+        run: python3 -m pip install --quiet --index-url https://pypi.org/simple numpy scipy sympy
+
+      - name: Verify object package
+        env:
+          OBJECT_PACKAGE: ${{ secrets.OBJECT_NUMERICAL_PACKAGE }}
+          OBJECT_REBUILD_ENTRY: ${{ secrets.OBJECT_NUMERICAL_ENTRY }}
+          GH_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          TARGET_PRIVATE_REPO: ${{ secrets.OBJECT_NUMERICAL_TARGET_REPO }}
+        run: |
+          set -eu
+          rm -rf /tmp/object-numerical-verify
+          mkdir -p /tmp/object-numerical-verify
+          if ! unzip -q "object/$OBJECT_PACKAGE" -d /tmp/object-numerical-verify > /tmp/object-numerical-verification.log 2>&1; then
+            echo 'OBJECT_NUMERICAL_VERIFICATION_FAIL'
+            exit 1
+          fi
+          set +e
+          python3 "/tmp/object-numerical-verify/$OBJECT_REBUILD_ENTRY" \
+            --root /tmp/object-numerical-verify \
+            --output /tmp/object-numerical-verify-result.json >> /tmp/object-numerical-verification.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if ! gh issue create --repo "$TARGET_PRIVATE_REPO" \
+              --title "Numerical object verification debug" \
+              --body-file /tmp/object-numerical-verification.log > /tmp/object-numerical-private-receipt.txt 2>&1; then
+              echo 'OBJECT_NUMERICAL_DEBUG_RECORD_FAIL'
+            fi
+            echo 'OBJECT_NUMERICAL_VERIFICATION_FAIL'
+            exit "$rc"
+          fi
+          if ! python3 - <<'PY' >> /tmp/object-numerical-verification.log 2>&1
+          import json
+          with open('/tmp/object-numerical-verify-result.json') as fh:
+              result = json.load(fh)
+          assert result['status'] == 'PASS'
+          assert result['public_checks_failed'] == 0
+          assert result['public_checks_passed'] == 10
+          assert result['new_qpu_tasks'] == 0
+          assert result['network_access'] is False
+          PY
+          then
+            echo 'OBJECT_NUMERICAL_VERIFICATION_FAIL'
+            exit 1
+          fi
+          echo 'OBJECT_NUMERICAL_VERIFICATION_PASS'
