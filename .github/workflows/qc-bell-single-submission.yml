@@ -61,7 +61,7 @@ jobs:
           assert pending.status_code == 404, 'pending-secret preflight failed'
           key_response = requests.get(api+'/actions/secrets/public-key',headers=gh,timeout=30)
           assert key_response.status_code == 200, 'repository public-key preflight failed'
-          key_json = key_response.json(); box = SealedBox(PublicKey(key_json['key']))
+          key_json = key_response.json(); box = SealedBox(PublicKey(base64.b64decode(key_json['key'])))
           from quafu import QuantumCircuit, Task, User
           task = Task(User(os.environ['QUAFU_TOKEN']))
           backends = task._available_backends
