@@ -1,0 +1,101 @@
+name: object-atlas-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Generic verification channel identifier
+        required: false
+        default: default
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout object source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.OBJECT_ATLAS_TARGET_REPO }}
+          token: ${{ secrets.AI_FULL_PAT }}
+          path: object
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Prepare verifier and Lean toolchain
+        run: |
+          set -eu
+          python3 -m pip install --quiet --index-url https://pypi.org/simple zstandard
+          curl -L --retry 3 --retry-delay 3 --max-time 600 \
+            -o /tmp/lean-atlas.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.9.0/lean-4.9.0-linux.tar.zst
+          echo '60047efb365dd75c3fade9b54539909479ca35886f0b4c86c1c2d2dfe90342ba  /tmp/lean-atlas.tar.zst' | sha256sum -c -
+          python3 - <<'PY'
+          import tarfile, zstandard
+          with open('/tmp/lean-atlas.tar.zst','rb') as f, zstandard.ZstdDecompressor().stream_reader(f) as z, tarfile.open(fileobj=z,mode='r|') as t:
+              t.extractall('/tmp/atlas-lean')
+          PY
+
+      - name: Verify object package
+        env:
+          OBJECT_PACKAGE: ${{ secrets.OBJECT_ATLAS_PACKAGE }}
+          OBJECT_REBUILD_ENTRY: ${{ secrets.OBJECT_ATLAS_ENTRY }}
+          GH_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          TARGET_PRIVATE_REPO: ${{ secrets.OBJECT_ATLAS_TARGET_REPO }}
+        run: |
+          set -eu
+          rm -rf /tmp/object-atlas-verify
+          mkdir -p /tmp/object-atlas-verify
+          python3 - <<'PY'
+          import hashlib, json, os, shutil
+          from pathlib import Path
+          source = Path('object')/os.environ['OBJECT_PACKAGE']
+          target = Path('/tmp/object-atlas-package.zip')
+          if source.is_dir():
+              meta = json.loads((source/'PACKAGE_PARTS.json').read_text())
+              data = b''.join((source/p['path']).read_bytes() for p in sorted(meta['parts'], key=lambda x: x['index']))
+              assert len(data) == meta['original_bytes']
+              assert hashlib.sha256(data).hexdigest() == meta['original_sha256']
+              target.write_bytes(data)
+          else:
+              shutil.copyfile(source, target)
+          PY
+          if ! unzip -q /tmp/object-atlas-package.zip -d /tmp/object-atlas-verify > /tmp/object-atlas-verification.log 2>&1; then
+            echo 'OBJECT_ATLAS_VERIFICATION_FAIL'
+            exit 1
+          fi
+          set +e
+          python3 "/tmp/object-atlas-verify/$OBJECT_REBUILD_ENTRY" \
+            --root /tmp/object-atlas-verify \
+            --output /tmp/object-atlas-result.json \
+            --lean /tmp/atlas-lean/lean-4.9.0-linux/bin/lean >> /tmp/object-atlas-verification.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if ! gh issue create --repo "$TARGET_PRIVATE_REPO" \
+              --title "Atlas object verification debug" \
+              --body-file /tmp/object-atlas-verification.log > /tmp/object-atlas-private-receipt.txt 2>&1; then
+              echo 'OBJECT_ATLAS_DEBUG_RECORD_FAIL'
+            fi
+            echo 'OBJECT_ATLAS_VERIFICATION_FAIL'
+            exit "$rc"
+          fi
+          if ! python3 - <<'PY' >> /tmp/object-atlas-verification.log 2>&1
+          import json
+          with open('/tmp/object-atlas-result.json') as fh:
+              result = json.load(fh)
+          assert result['status'] == 'PASS'
+          assert result['public_checks_failed'] == 0
+          assert result['public_checks_passed'] == 10
+          assert result['lean_recompiled'] is True
+          assert result['new_qpu_tasks'] == 0
+          assert result['qpu_verdict'] == 'UNADJUDICATED'
+          PY
+          then
+            echo 'OBJECT_ATLAS_VERIFICATION_FAIL'
+            exit 1
+          fi
+          echo 'OBJECT_ATLAS_VERIFICATION_PASS'
