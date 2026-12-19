@@ -1,0 +1,72 @@
+name: object-sdk-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Generic verification channel identifier
+        required: false
+        default: default
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout object source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.OBJECT_SDK_TARGET_REPO }}
+          token: ${{ secrets.AI_FULL_PAT }}
+          path: object
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Install and run known-answer SDK tests
+        env:
+          OBJECT_PACKAGE: ${{ secrets.OBJECT_SDK_PACKAGE }}
+          RESULT_NAME: ${{ secrets.OBJECT_SDK_RESULT_NAME }}
+          GH_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          TARGET_PRIVATE_REPO: ${{ secrets.OBJECT_SDK_TARGET_REPO }}
+        run: |
+          set -eu
+          rm -rf /tmp/object-sdk-smoke /tmp/object-sdk-result
+          mkdir -p /tmp/object-sdk-smoke /tmp/object-sdk-result
+          unzip -q "object/$OBJECT_PACKAGE" -d /tmp/object-sdk-smoke
+          python3 -m pip install --quiet --index-url https://pypi.org/simple -r /tmp/object-sdk-smoke/requirements.txt > /tmp/object-sdk-smoke.log 2>&1
+          set +e
+          (cd /tmp/object-sdk-smoke && python3 sdk_smoke.py) >> /tmp/object-sdk-smoke.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if ! gh issue create --repo "$TARGET_PRIVATE_REPO" \
+              --title "SDK object smoke debug" \
+              --body-file /tmp/object-sdk-smoke.log > /tmp/object-sdk-private-receipt.txt 2>&1; then
+              echo 'OBJECT_SDK_DEBUG_RECORD_FAIL'
+            fi
+            echo 'OBJECT_SDK_SMOKE_FAIL'
+            exit "$rc"
+          fi
+          RESULT_DIR="/tmp/object-sdk-result/$RESULT_NAME"
+          mkdir -p "$RESULT_DIR"
+          cp /tmp/object-sdk-smoke/sdk_smoke_results.json "$RESULT_DIR/"
+          cp /tmp/object-sdk-smoke/requirements.txt "$RESULT_DIR/"
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          root=Path('/tmp/object-sdk-result')/os.environ['RESULT_NAME']
+          files=sorted(p for p in root.iterdir() if p.is_file() and p.name not in ('INDEX.json','MANIFEST.sha256'))
+          (root/'INDEX.json').write_text(json.dumps({'schema':'generic-sdk-result/v1','files':[{'path':p.name,'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]},indent=2)+'\n')
+          files=sorted(p for p in root.iterdir() if p.is_file() and p.name!='MANIFEST.sha256')
+          (root/'MANIFEST.sha256').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
+          PY
+          if ! ARCHIVE_DIR="$RESULT_DIR" COMMIT_MESSAGE='Archive generic SDK known-answer result' \
+            CERT_PATH=/tmp/object-sdk-result-certificate.json \
+            python3 /tmp/object-sdk-smoke/rest_commit_and_readback_generic.py >> /tmp/object-sdk-smoke.log 2>&1; then
+            echo 'OBJECT_SDK_SMOKE_FAIL'
+            exit 1
+          fi
+          echo 'OBJECT_SDK_SMOKE_PASS'
