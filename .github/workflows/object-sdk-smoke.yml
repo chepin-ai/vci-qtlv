@@ -36,8 +36,8 @@ jobs:
           rm -rf /tmp/object-sdk-smoke /tmp/object-sdk-result
           mkdir -p /tmp/object-sdk-smoke /tmp/object-sdk-result
           unzip -q "object/$OBJECT_PACKAGE" -d /tmp/object-sdk-smoke
-          python3 -m pip install --quiet --index-url https://pypi.org/simple -r /tmp/object-sdk-smoke/requirements.txt > /tmp/object-sdk-smoke.log 2>&1
           set +e
+          python3 -m pip install --quiet --index-url https://pypi.org/simple -r /tmp/object-sdk-smoke/requirements.txt > /tmp/object-sdk-smoke.log 2>&1
           (cd /tmp/object-sdk-smoke && python3 sdk_smoke.py) >> /tmp/object-sdk-smoke.log 2>&1
           rc=$?
           set -e
