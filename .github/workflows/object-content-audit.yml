@@ -1,0 +1,87 @@
+name: object-content-audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Generic verification channel identifier
+        required: false
+        default: default
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout object source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.OBJECT_CONTENT_TARGET_REPO }}
+          token: ${{ secrets.AI_FULL_PAT }}
+          path: object
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Run resumable content audit
+        env:
+          OBJECT_PACKAGE: ${{ secrets.OBJECT_CONTENT_PACKAGE }}
+          AUDIT_ENTRY: ${{ secrets.OBJECT_CONTENT_ENTRY }}
+          CENSUS_FILE: ${{ secrets.OBJECT_CONTENT_CENSUS }}
+          AUDIT_OUTPUT: ${{ secrets.OBJECT_CONTENT_OUTPUT }}
+          CORPUS_FILE: ${{ secrets.OBJECT_CONTENT_CORPUS }}
+          RESULT_NAME: ${{ secrets.OBJECT_CONTENT_RESULT_NAME }}
+          GH_TOKEN: ${{ secrets.AI_FULL_PAT }}
+          TARGET_PRIVATE_REPO: ${{ secrets.OBJECT_CONTENT_TARGET_REPO }}
+        run: |
+          set -eu
+          rm -rf /tmp/object-content-audit /tmp/object-content-result
+          mkdir -p /tmp/object-content-audit /tmp/object-content-result
+          python3 -m pip install --quiet --index-url https://pypi.org/simple requests
+          if ! unzip -q "object/$OBJECT_PACKAGE" -d /tmp/object-content-audit > /tmp/object-content-audit.log 2>&1; then
+            echo 'OBJECT_CONTENT_AUDIT_FAIL'
+            exit 1
+          fi
+          set +e
+          python3 "/tmp/object-content-audit/$AUDIT_ENTRY" \
+            --census "/tmp/object-content-audit/$CENSUS_FILE" \
+            --output "/tmp/object-content-audit/$AUDIT_OUTPUT" \
+            --corpus-jsonl "/tmp/object-content-audit/$CORPUS_FILE" \
+            --workers 24 >> /tmp/object-content-audit.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if ! gh issue create --repo "$TARGET_PRIVATE_REPO" \
+              --title "Content object audit debug" \
+              --body-file /tmp/object-content-audit.log > /tmp/object-content-private-receipt.txt 2>&1; then
+              echo 'OBJECT_CONTENT_DEBUG_RECORD_FAIL'
+            fi
+            echo 'OBJECT_CONTENT_AUDIT_FAIL'
+            exit "$rc"
+          fi
+          RESULT_DIR="/tmp/object-content-result/$RESULT_NAME"
+          mkdir -p "$RESULT_DIR"
+          cp "/tmp/object-content-audit/$AUDIT_OUTPUT" "$RESULT_DIR/"
+          cp "/tmp/object-content-audit/${AUDIT_OUTPUT%.json}_summary.json" "$RESULT_DIR/"
+          cp "/tmp/object-content-audit/$CORPUS_FILE" "$RESULT_DIR/"
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          root=Path(os.environ['RESULT_NAME'])
+          # Resolve against the private result staging directory without printing its name.
+          root=Path('/tmp/object-content-result')/root
+          files=sorted(p for p in root.iterdir() if p.is_file() and p.name not in ('INDEX.json','MANIFEST.sha256'))
+          index={'schema':'generic-content-audit-result/v1','files':[{'path':p.name,'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]}
+          (root/'INDEX.json').write_text(json.dumps(index,indent=2)+'\n')
+          files=sorted(p for p in root.iterdir() if p.is_file() and p.name!='MANIFEST.sha256')
+          (root/'MANIFEST.sha256').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
+          PY
+          if ! ARCHIVE_DIR="$RESULT_DIR" COMMIT_MESSAGE='Archive generic content audit result' \
+            CERT_PATH=/tmp/object-content-result-certificate.json \
+            python3 "/tmp/object-content-audit/rest_commit_and_readback_generic.py" >> /tmp/object-content-audit.log 2>&1; then
+            echo 'OBJECT_CONTENT_AUDIT_FAIL'
+            exit 1
+          fi
+          echo 'OBJECT_CONTENT_AUDIT_PASS'
